@@ -8,12 +8,11 @@
 这一场把真前端(同一份 index.html、同一条 `__gcodeEvent` 入口)开在真 Chromium 里,
 量四个数:
 
-  A. 一发一往返:600 条 text_delta 每条一次 page.evaluate —— 对应今天
-     `GuiUI.push` 每个增量一次 `window.evaluate_js` 的形状;
+  A. 一发一往返:600 条 text_delta 每条一次 page.evaluate,作为未合批对照;
   B. 一次往返喂 600 条:同样的内容,循环放在 JS 里面 —— 差值就是"往返本身"的代价;
-  C. 增量渲染的分项耗时:renderMd / toBottom / foldAllTraces 各占多少;
-  D. 越答越慢的那条曲线:前 50 条 vs 后 50 条增量的单条耗时 —— 整段重排是
-     O(n²) 的,这一段量出来的是"答到后面为什么开始卡"。
+  C. 渲染的分项耗时:renderMd / toBottom / foldAllTraces 各占多少;
+  D. Markdown 单价随全文字数的曲线。流式中途现已改成追加原文,完整 Markdown
+     只在收尾做;H 场另用调用次数钉住这条结构性收益,不靠毫秒阈值。
 
 跑法(项目根目录):
     PYTHONIOENCODING=utf-8 .venv/Scripts/python.exe scripts/e2e_ui_lag.py
@@ -392,6 +391,123 @@ def check_session_switches(page):
     print("F 会话切换回归:", report, "并发请求上限 = 1; 连点/搜索/失败重试/后台恢复通过")
 
 
+def check_optimized_paths(page):
+    """钉住本轮的结构性收益,不靠不同机器上的脆弱毫秒阈值。"""
+    streamed = page.evaluate(r"""async () => {
+      const messages = Array.from({length:1500}, (_,i) => [
+        {role:'user', text:'第 '+i+' 问'},
+        {role:'assistant', text:'## 历史 '+i+'\n- 第一点'}]).flat();
+      renderHistory(messages);
+      // 隔离视口附近历史正文的 IntersectionObserver;这里只量当前回答的流式路径。
+      if (chatBodyObserver) { chatBodyObserver.disconnect(); chatBodyObserver = null; }
+      __ev({type:'user', text:'在长历史上继续回答'});
+      let parseCalls = 0, traceScans = 0;
+      const oldParse = marked.parse, oldQsa = chat.querySelectorAll;
+      marked.parse = function(...args) { parseCalls++; return oldParse.apply(this, args); };
+      chat.querySelectorAll = function(sel, ...args) {
+        if (sel === '.trace' || sel === '.trace .think') traceScans++;
+        return oldQsa.call(this, sel, ...args);
+      };
+      try {
+        const t = performance.now();
+        __gcodeEvents([{type:'text_delta',text:'## 新回答\n'}, ...Array.from(
+          {length:600}, () => ({type:'text_delta',
+            text:'这一项要注意的地方不少,来看下面这段:\n- 第一点\n- 第二点\n'}))]);
+        await new Promise(r => setTimeout(r, 140));
+        const elapsed = performance.now() - t;
+        const mid = {parseCalls, traceScans,
+          chars:__last().querySelector('.body').textContent.length};
+        __ev({type:'finish_stream'});
+        return {elapsed, mid, parseAtFinish:parseCalls, scansAtFinish:traceScans,
+          headings:__last().querySelectorAll('.body h2').length,
+          raw:__last().dataset.raw.length,
+          historyLong:chat.classList.contains('history-long')};
+      } finally {
+        marked.parse = oldParse;
+        chat.querySelectorAll = oldQsa;
+      }
+    }""")
+    assert streamed["mid"]["parseCalls"] == 0, streamed
+    assert streamed["mid"]["traceScans"] == 0, streamed
+    assert streamed["mid"]["chars"] == streamed["raw"], streamed
+    assert streamed["parseAtFinish"] == 1 and streamed["headings"] == 1, streamed
+    assert streamed["scansAtFinish"] == 2 and streamed["historyLong"], streamed
+    print(f"H 长历史上续答:600 增量+渲染 {streamed['elapsed']:.0f} ms; "
+          "中途 Markdown 0 次 / 全聊天 trace 扫描 0 次,收尾各 1 轮")
+
+    searched = page.evaluate(r"""async () => {
+      const messages = Array.from({length:40}, (_,i) => ({
+        role:'assistant', text:'长回答 '+i+' '+('内容'.repeat(1600))+'\nneedle'}));
+      renderHistory(messages);
+      const pendingAtInsert = chat.querySelectorAll('[data-md-pending]').length;
+      openFind();
+      $('findInput').value = 'needle';
+      for (let i = 0; i < 5; i++) $('findInput').dispatchEvent(new Event('input'));
+      const pendingImmediate = chat.querySelectorAll('[data-md-pending]').length;
+      await new Promise(r => setTimeout(r, 240));
+      const pendingAfterSearch = chat.querySelectorAll('[data-md-pending]').length;
+      const keptLong = chat.classList.contains('history-long');
+      const hits = find.ranges.length;
+      closeFind();
+
+      $('findInput').value = '';
+      renderHistory(messages);
+      if (chatBodyObserver) { chatBodyObserver.disconnect(); chatBodyObserver = null; }
+      const pendingBeforeClose = chat.querySelectorAll('[data-md-pending]').length;
+      openFind();
+      $('findInput').value = 'needle';
+      $('findInput').dispatchEvent(new Event('input'));
+      closeFind();
+      await new Promise(r => setTimeout(r, 220));
+      const pendingAfterClose = chat.querySelectorAll('[data-md-pending]').length;
+      return {pendingAtInsert, pendingImmediate, pendingAfterSearch,
+        keptLong, hits, pendingBeforeClose, pendingAfterClose};
+    }""")
+    assert searched["pendingAtInsert"] == 40, searched
+    assert searched["pendingImmediate"] == 40, "搜索输入没有防抖"
+    assert searched["pendingAfterSearch"] == 0 and searched["hits"] == 40, searched
+    assert searched["keptLong"], "搜索永久取消了 content-visibility"
+    assert searched["pendingAfterClose"] == searched["pendingBeforeClose"], \
+        "关闭搜索后旧计时器仍在跑"
+    print("I 长历史搜索:输入防抖/关闭取消/保留离屏布局通过;40 条长回答按需排版")
+
+    panels = page.evaluate(r"""async () => {
+      const job = {id:'j1',cwd:'D:/demo',command:'ping',tail:'old',running:true,
+        elapsed:1,exit_code:null,killed:false};
+      pywebview.api.get_terminal = () => Promise.resolve({ok:true,cwd:'D:/demo',jobs:[job]});
+      toggleTermDock(true);
+      await tpLoad(true);
+      const first = $('tpStream').firstElementChild;
+      await tpLoad(true);
+      const reused = first === $('tpStream').firstElementChild;
+      job.elapsed = 9;
+      await tpLoad(true);
+      const tickOnly = first === $('tpStream').firstElementChild
+        && $('tpStream').textContent.includes('⏳ 9s');
+      job.tail = 'new output';
+      await tpLoad(true);
+      const rebuiltOnOutput = first !== $('tpStream').firstElementChild
+        && $('tpStream').textContent.includes('new output');
+      toggleTermDock(false);
+
+      const data = {ok:true,has_plan:true,total:1,done:1,ready:[],blocked:[],failed:[],
+        steps:[{n:1,title:' cached step ',status:'done',depends_on:[]}],path:'plans/plan.md'};
+      const sentinel = document.createElement('div');
+      sentinel.id = 'plan-sentinel';
+      $('plBody').replaceChildren(sentinel);
+      $('planOverlay').classList.remove('show');
+      renderPlan(data);
+      const hiddenKept = sentinel.isConnected;
+      $('planOverlay').classList.add('show');
+      renderPlan(data);
+      const visibleDrawn = $('plBody').textContent.includes('cached step');
+      $('planOverlay').classList.remove('show');
+      return {reused,tickOnly,rebuiltOnOutput,hiddenKept,visibleDrawn};
+    }""")
+    assert all(panels.values()), panels
+    print("J 面板:终端相同快照复用 DOM/耗时单更/输出变更重排;隐藏计划不重建")
+
+
 def main() -> int:
     from playwright.sync_api import sync_playwright
 
@@ -476,6 +592,7 @@ def main() -> int:
         for row in curve:
             print(f"    {row['n']:5d} 字:{row['one']:.3f} ms   ({row['one']/base:.1f}×)")
         check_session_switches(page)
+        check_optimized_paths(page)
         print("页面错误:" + ("无" if not errors else " / ".join(errors[:3])))
         browser.close()
     shutdown()

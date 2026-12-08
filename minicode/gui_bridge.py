@@ -46,7 +46,7 @@ from minicode.permission import MODE_LABELS, PERMISSION_MODES
 from minicode.sandbox import SandboxState, classify_path, policy_from_raw, policy_to_raw
 from minicode.session import (display_title,
                               export_filename as session_export_name,
-                              list_sessions,
+                              list_sessions, replay_log,
                               search_logs as search_session_logs,
                               to_markdown as session_to_markdown,
                               user_message_at)
@@ -954,7 +954,8 @@ class Bridge:
 
     @_navigation_locked
     def open_session(self, load_path: Path | None = None, *,
-                     current: bool = True, origin: str = "") -> SessionRunner:
+                     current: bool = True, origin: str = "",
+                     preloaded=None) -> SessionRunner:
         """新建一个会话运行器(可顺带从留档恢复),并切为当前会话。
 
         LLM/MCP 与沙箱策略共享,沙箱状态只在同一工作区复用。
@@ -992,7 +993,7 @@ class Bridge:
             sandbox=self._sandbox, origin=origin)
         agent.mcp = self._mcp
         if load_path is not None:
-            session.load_from(Path(load_path))
+            session.load_from(Path(load_path), prepared=preloaded)
         runner = SessionRunner(ui.session_key, agent, session, ui)
         self._runners[runner.key] = runner
         if current:
@@ -4718,9 +4719,12 @@ class Bridge:
             return summaries[idx - 1], summaries
         return None, summaries
 
-    @_navigation_locked
     def resume_session(self, index) -> dict:
-        """按留档文件名或序号恢复会话,校验并切回原工作区,不打断后台任务。"""
+        """按留档文件名或序号恢复会话,校验并切回原工作区,不打断后台任务。
+
+        摘要目录扫描、历史载荷转换和同步 JS 都不占导航锁;锁内只选定并切换
+        runner。前端本来就把交互式切换串成一路,后台回合则继续写自己的 Session。
+        """
         chosen, _summaries = self._resolve_session_summary(index)
         if chosen is None:
             return {"ok": False, "msg": "会话不存在"}
@@ -4732,29 +4736,40 @@ class Bridge:
         if target is None:
             return {"ok": False,
                     "msg": f"这条会话原来的工作区不可用,没有恢复:{err}"}
-        switched = ws.key(target) != ws.key(self.workspace)
-        if live is not None:
-            self.switch_to(live)
-            key, n = live.key, max(0, len(live.session.messages) - 1)
-        else:
-            if switched:
-                self._retarget_workspace(target)
-            runner = self.open_session(load_path=chosen.path)
-            key, n = runner.key, max(0, len(runner.session.messages) - 1)
+        # 冷会话最贵的 JSONL 读与逐行解析也在锁外完成;open_session 只把
+        # 同一份重放结果装进新 runner,并照原口径追加 resumed/repaired 留档。
+        preloaded = None if live is not None else replay_log(chosen.path)
+        with self._navigation_lock:
+            live = self._runner_for_log(chosen.path)
+            switched = ws.key(target) != ws.key(self.workspace)
+            if live is not None:
+                self.switch_to(live)
+                runner = live
+            else:
+                if switched:
+                    self._retarget_workspace(target)
+                runner = self.open_session(load_path=chosen.path, preloaded=preloaded)
+            key = runner.key
+            n = max(0, len(runner.session.messages) - 1)
+            busy = runner.busy
+            workspace = runner.agent.ctx.workspace
+
+        # 这里固定读刚选中的 runner,不再经 self.session 间接读"此刻的别人";
+        # _messages_for_frontend 自己会取消息列表快照,后台追加不会撕裂两趟遍历。
+        history = self._messages_for_frontend(runner.session, workspace)
         self.ui.push("cleared", session=key, restoring=True)
         if switched:
             self.ui.push("workspace", session=key,
-                         **ws.entry(self.workspace, self.app_dir))
+                         **ws.entry(workspace, self.app_dir))
             self._apply_chrome()
             self.invalidate_env_info()
-        self.ui.push("resumed", session=key, messages=self._history_for_frontend(),
-                     busy=self._busy)
-        where = f";已切回原工作区 {self.workspace}" if switched else ""
+        self.ui.push("resumed", session=key, messages=history, busy=busy)
+        where = f";已切回原工作区 {workspace}" if switched else ""
         self.ui.push("info", session=key,
                      text=f"已恢复 {n} 条消息(来自 {chosen.path.name}){where}")
         self._push_sessions()
         return {"ok": True, "session": key, "switched": switched,
-                "workspace": str(self.workspace)}
+                "workspace": str(workspace)}
 
     # ------------------------------------------------------------ 会话导出 / 搜索
 
@@ -5047,11 +5062,15 @@ class Bridge:
             runner.ui.push("busy", value=False)
             self._push_sessions()
 
-    @_navigation_locked
     def _push_sessions(self) -> None:
-        running_paths = {str(r.log_path) for r in self.running_sessions() if r.log_path}
-        cur_path = self.session.log_path
-        cur_key = ws.key(self.workspace)
+        # 任务开始/结束都会刷侧栏。只把当前状态快照放在导航锁里;摘要磁盘
+        # 扫描与同步 JS 在锁外做,免得后台回合收尾挡住一次会话切换。
+        with self._navigation_lock:
+            running_paths = {str(r.log_path) for r in self._runners.values()
+                             if r.busy and r.log_path}
+            current = self._current
+            cur_path = current.session.log_path if current is not None else None
+            cur_key = ws.key(self.workspace)
         items = []
         for i, s in enumerate(list_sessions(self.sessions_dir,
                                         limit=SESSION_LIST_LIMIT), start=1):
@@ -5114,16 +5133,19 @@ class Bridge:
         规格,不能让两份各自解释一遍。
         """
         out = []
+        # 会话可能仍在后台追加消息。先取一次列表快照,两趟遍历读同一份视图;
+        # 字典入账后不再原地改,因此这里不必深拷整段工具输出。
+        messages = list(session.messages)
         # 工具结果按 tool_call_id 回来,消息里没有 name;先建一张 id -> name 的表。
         names: dict[str, str] = {}
-        for m in session.messages:
+        for m in messages:
             if m.get("role") != "assistant":
                 continue
             for t in (m.get("tool_calls") or []):
                 fn = t.get("function") or {}
                 if t.get("id"):
                     names[str(t["id"])] = str(fn.get("name") or "")
-        for m in session.messages:
+        for m in messages:
             role = m.get("role")
             if role == "system":
                 continue

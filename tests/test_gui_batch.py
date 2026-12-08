@@ -77,6 +77,18 @@ def test_adjacent_same_type_merge_into_one_event():
     assert events[0]["text"] == "哈" * 20
 
 
+def test_adjacent_deltas_from_different_sessions_never_merge():
+    """基础 GuiUI 被所有会话共享:同类型不是足够的合并键。"""
+    ui, w = _ui()
+    ui.push("text_delta", session="s1", text="甲")
+    ui.push("text_delta", session="s2", text="乙")
+    ui.push("text_delta", session="s1", text="丙")
+    ui.flush()
+    events = _drain(w)
+    assert [(e["session"], e["text"]) for e in events] == [
+        ("s1", "甲"), ("s2", "乙"), ("s1", "丙")]
+
+
 def test_a_non_delta_event_flushes_first_so_order_survives():
     """工具卡不许插在正文中间:攒着的增量必须先落地。"""
     ui, w = _ui()

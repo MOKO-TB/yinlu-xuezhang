@@ -3343,6 +3343,8 @@ try {
   .msg.assistant .body{ background:var(--surface); border:1px solid var(--line-soft);
     border-radius:12px; padding:15px 18px; box-shadow:none;
     font-size:14.2px; line-height:1.75; }
+  /* 流式中途只追加原文;收尾再换成完整 Markdown,不把整条回答反复重排。 */
+  .msg.assistant .body.streaming{ white-space:pre-wrap; }
   html.dark .msg.assistant .body{ background:var(--surface);
     border-color:var(--line-soft); }
   .trace, .think{ background:transparent; border:1px solid var(--line-soft);
@@ -4560,7 +4562,8 @@ let chatBatch = null;    // 恢复会话时消息先挂到 DocumentFragment,最�
 let chatRenderEpoch = 0;
 let lastRegenerateButton = null;
 let chatBodyObserver = null;
-const HISTORY_LAZY_LIMIT = 400;   // 超过这么多条消息才启用离屏延迟渲染
+const HISTORY_LAZY_LIMIT = 400;   // 条数与总字数任一过重都启用离屏延迟渲染
+const HISTORY_LAZY_CHARS = 120000; // 399 条长回答也不该绕过惰性排版
 let activeAsk = null;    // 流内提问卡的当前状态(一次只让一张可操作)
 let activePlanReview = null;   // 流内计划核对卡的当前状态(批单与提问分家)
 const widgetCards = new Map();   // widget_id -> 卡片节点,实时事件去重
@@ -5299,6 +5302,7 @@ const find = {
   ranges: [], at: -1, q: "",
   supported: (typeof CSS !== "undefined" && !!CSS.highlights && typeof window.Highlight === "function"),
 };
+let findTimer = 0;
 
 function setFindNote(text) {
   const el = $("findNote");
@@ -5390,6 +5394,7 @@ function stepFind(delta) {
 }
 
 function runFind(raw, keepView) {
+  if (findTimer) { clearTimeout(findTimer); findTimer = 0; }
   find.q = String(raw || "").trim();
   if (find.q.length < 2) {
     clearFind();
@@ -5418,6 +5423,7 @@ function openFind() {
 }
 
 function closeFind() {
+  if (findTimer) { clearTimeout(findTimer); findTimer = 0; }
   $("findBar").classList.remove("show");
   clearFind();
   setFindNote("");
@@ -5425,7 +5431,13 @@ function closeFind() {
   $("input").focus();
 }
 
-$("findInput").addEventListener("input", () => runFind($("findInput").value));
+$("findInput").addEventListener("input", () => {
+  if (findTimer) clearTimeout(findTimer);
+  findTimer = setTimeout(() => {
+    findTimer = 0;
+    runFind($("findInput").value);
+  }, 160);
+});
 $("findInput").addEventListener("keydown", (e) => {
   if (e.key === "Enter") { e.preventDefault(); stepFind(e.shiftKey ? -1 : 1); }
   else if (e.key === "Escape") { e.preventDefault(); closeFind(); }
@@ -6207,7 +6219,7 @@ function ensureAssistant() {
           think, thTime: wrap.querySelector(".th-time"),
           stats: wrap.querySelector(".stats"),
           text: "", reasoningText: "", reasonStart: 0, toolCount: 0,
-          lastRender: 0, timer: null, thTick: null, workTimer: null };
+          lastRender: 0, streamRendered: 0, timer: null, thTick: null, workTimer: null };
   lastTraceTurn = cur;                      // 本轮的工具卡片都落进这个 trace
   return cur;
 }
@@ -6493,12 +6505,27 @@ function renderAssistant(force, final) {
   c.wrap.dataset.raw = c.text;
   c.body.hidden = !hasText;                 // 没有正文就不显示空框
   c.wrap.classList.toggle("trace-only", !hasText);
-  if (hasText) { c.body.innerHTML = renderMd(c.text); fixImages(c.body);
-                 // 公式**只在收尾画一次**(v0.9.188):流式期间每 90ms 重建一次
-                 // innerHTML,KaTeX 的"已画过"标记跟着丢,于是每一次都把**整段**
-                 // 公式重排一遍 —— 数学类回答的掉帧主要来自这里。中间态显示原文,
-                 // 收尾(finish_stream)统一排一次。
-                 if (final) renderMathBlocks(c.body); }
+  if (hasText && final) {
+    // 完整 Markdown、图片与公式只在收尾做一次。中途反复 innerHTML 会让整轮
+    // 回答的解析成本变成 O(n²),还会把 KaTeX/图片的节点标记一起毁掉。
+    c.body.classList.remove("streaming");
+    c.body.innerHTML = renderMd(c.text);
+    c.streamRendered = 0;
+    fixImages(c.body);
+    renderMathBlocks(c.body);
+  } else if (hasText) {
+    // 中间态只追加尚未上屏的原文。浏览器不用重新解析整条回答,换行由
+    // .body.streaming 保留;finish_stream 再换成同一套完整排版。
+    if (!c.body.classList.contains("streaming") || c.streamRendered > c.text.length) {
+      c.body.textContent = "";
+      c.body.classList.add("streaming");
+      c.streamRendered = 0;
+    }
+    if (c.streamRendered < c.text.length) {
+      c.body.appendChild(document.createTextNode(c.text.slice(c.streamRendered)));
+      c.streamRendered = c.text.length;
+    }
+  }
   toBottom();
 }
 
@@ -7169,9 +7196,15 @@ window.__gcodeEvent = function (e) {
       addUserMsg(e.text || "", e.atts);
       break;
     case "text_delta": {
+      const previous = lastTraceTurn;
       const c = ensureAssistant();
       thinkStop(c);          // 正文开始输出 = 思考结束:实时那一行定稿,计时器收掉
-      foldAllTraces();
+      if (!c.text) {
+        // 只在这条助手块第一次出正文时折叠相关过程区。每条增量都扫描
+        // 全聊天 .trace/.think 的开销不在 90ms 节流内,长历史下尤其明显。
+        if (previous && previous !== c) foldTrace(previous);
+        foldTrace(c);
+      }
       lastSent = null;      // 模型真的开始答了:这句是送到了的,不该再放回输入框
       c.text += e.text;
       renderAssistant(false);
@@ -7656,13 +7689,17 @@ function observeLazyBodies() {
 function ensureAllHistoryBodies() {
   if (chatBodyObserver) { chatBodyObserver.disconnect(); chatBodyObserver = null; }
   chat.querySelectorAll('[data-md-pending="1"]').forEach(renderLazyBody);
-  chat.classList.remove("history-long");
+  // 搜索需要正文文本,不需要取消 content-visibility。类一摘掉,本次会话
+  // 之后每次滚动都要为所有离屏消息付布局成本,而且关搜索也不会恢复。
 }
 
 function renderHistory(messages) {
   if (fullscreenArt) closeArtifactFullscreen();
   resetChatRendering();
-  const lazyHistory = messages.length > HISTORY_LAZY_LIMIT && !!window.IntersectionObserver;
+  const historyChars = messages.reduce((n, m) => n +
+    (m.role === "assistant" && m.text ? m.text.length : 0), 0);
+  const lazyHistory = !!window.IntersectionObserver &&
+    (messages.length > HISTORY_LAZY_LIMIT || historyChars > HISTORY_LAZY_CHARS);
   chat.classList.toggle("history-long", lazyHistory);
   const frag = document.createDocumentFragment();
   chatBatch = frag;
@@ -12345,6 +12382,9 @@ function renderPlan(r) {
   actRerender();
   const pill = $("plPill");
   if (pill) pill.textContent = (r && r.has_plan && r.total) ? ` ${r.done}/${r.total}` : "";
+  // 后台计划变化只更新数据、角标和已打开的监控段。弹层没人看时不重建
+  // 整套隐藏 DOM;下次打开会先画手里这份,再经 loadPlan 取最新状态。
+  if (!$("planOverlay").classList.contains("show")) return;
   const body = $("plBody"), cols = $("plCols"), note = $("plNote"), btn = $("btnPlanDispatch");
   const bar = $("plBar"), prog = $("plProg");
   if (!r || !r.ok) {
@@ -12407,6 +12447,7 @@ function loadPlan() {
 
 function openPlanDlg() {
   $("planOverlay").classList.add("show");
+  if (planData) renderPlan(planData);
   loadPlan();
 }
 $("btnPlan").addEventListener("click", openPlanDlg);
@@ -15538,7 +15579,7 @@ async function gitLoadSnaps() {
    输入行走 terminal_run —— 沙箱硬闸在后端照拦(REJECT 级不认人),
    要确认的(权限档位 confirm/accept_edits)前端先弹一次确认:用户本人就是
    确认人,这一坞存在的意义就是这个;但硬闸永远在。 */
-let tpTimer = 0, tpShow = "";
+let tpTimer = 0, tpShow = "", tpSignature = "";
 
 function termDockOpen() { return !$("termDock").hidden; }
 
@@ -15552,6 +15593,7 @@ function toggleTermDock(force) {
   if (on) {
     const tn = $("tdTabName");
     if (tn) tn.textContent = (wsInfo && wsInfo.name) || "mini-code";
+    tpSignature = "";
     tpLoad(false);
   } else if (tpTimer) { clearTimeout(tpTimer); tpTimer = 0; }
 }
@@ -15631,6 +15673,20 @@ async function tpLoad(quiet) {
   // terminal_facts 为"在跑优先"排过序,流要的是先后 —— 用 id 还原。
   const ordered = [...jobs].sort((a, b) =>
     (parseInt(String(a.id).slice(1), 10) || 0) - (parseInt(String(b.id).slice(1), 10) || 0));
+  const signature = JSON.stringify({cwd: tpCwd, note: r.note || "", jobs: ordered.map(j => [
+    j.id, j.cwd || "", j.command || "", j.tail || "", !!j.running,
+    j.exit_code, !!j.killed])});
+  if (signature === tpSignature) {
+    // 输出和状态没变就只走针;不要周期性替换整段 innerHTML、重绑所有按钮。
+    const byId = new Map(jobs.map(j => [String(j.id), j]));
+    stream.querySelectorAll("[data-elapsed]").forEach(el => {
+      const j = byId.get(el.dataset.elapsed);
+      if (j && j.running) el.textContent = `⏳ ${j.elapsed}s`;
+    });
+    tpTick(jobs.some(j => j.running) ? 1600 : 4000);
+    return;
+  }
+  tpSignature = signature;
   const parts = ['<div class="t-banner">Windows PowerShell</div>'
     + '<div class="t-banner">版权所有(C) Microsoft Corporation。保留所有权利。</div>'
     + '<div class="t-banner"> </div>'
@@ -15638,7 +15694,7 @@ async function tpLoad(quiet) {
     + '<div> </div>'];
   for (const j of ordered) {
     parts.push(`<div><span class="t-prompt">${esc(tpPromptLine(j.cwd || tpCwd, ""))}</span><span class="t-cmd">${esc(j.command)}</span>${j.running
-      ? ` <span class="t-dim">⏳ ${j.elapsed}s</span> <button class="t-stop" data-kill="${esc(j.id)}">停</button>`
+      ? ` <span class="t-dim" data-elapsed="${esc(j.id)}">⏳ ${j.elapsed}s</span> <button class="t-stop" data-kill="${esc(j.id)}">停</button>`
       : ""}</div>`);
     if (j.tail) parts.push(`<div>${esc(j.tail)}</div>`);
     if (!j.running && j.exit_code) parts.push(`<div class="t-dim"># 退出码 ${j.exit_code}${j.killed ? "(已终止)" : ""}</div>`);
@@ -15661,7 +15717,7 @@ function gpIsPage(id) { return SidePages._active === id && actOpen; }
 /* 坞的接线与拖高:控制件是静态 HTML,启动绑一次;高度走 --dock-h,
    松手记账(与面板宽度同一条路),双击回 280。 */
 (function termDockWiring() {
-  $("tpRefresh").addEventListener("click", () => tpLoad(false));
+  $("tpRefresh").addEventListener("click", () => { tpSignature = ""; tpLoad(false); });
   if ($("tpRunTests")) {
     $("tpRunTests").addEventListener("click", () => {
       const ta = $("input");
@@ -16017,7 +16073,8 @@ $("btnTerminal").addEventListener("click", () => toggleTermDock());
    跨重启还活着(留档在,重开即接上)。事件带着自己的 session 键 —— 正在看的
    线程画进这里,没看的只更新忙闲;绝不漏进主聊天区(路由在后台闸之前)。
    轻量是刻意的:气泡只认正文与工具行,工作过程的全套卡片留在主聊天区。 */
-const SC = { keys: new Set(), activeKey: "", activeFile: "", busy: false, bubble: null };
+const SC = { keys: new Set(), activeKey: "", activeFile: "", busy: false,
+             bubble: null, text: "", timer: 0 };
 SidePages.register({
   id: "sidechat", title: "侧聊",
   setup(el) {
@@ -16059,8 +16116,21 @@ async function scRefresh(keep) {
   else scShowEmpty();
 }
 
+function scResetStream() {
+  if (SC.timer) { clearTimeout(SC.timer); SC.timer = 0; }
+  SC.bubble = null;
+  SC.text = "";
+}
+
+function scFlushStream() {
+  if (SC.timer) { clearTimeout(SC.timer); SC.timer = 0; }
+  if (SC.bubble) SC.bubble.textContent = SC.text;
+  scScroll();
+}
+
 function scShowEmpty() {
-  SC.activeKey = ""; SC.activeFile = ""; SC.busy = false; SC.bubble = null;
+  SC.activeKey = ""; SC.activeFile = ""; SC.busy = false;
+  scResetStream();
   $("scBody").innerHTML = '<div class="sp-empty">侧聊是「不打断主任务」的小会话:'
     + "问个概念、改段文案、随手一算 —— 它有自己的上下文,主任务在跑也照常回话。"
     + "点右上角 ＋ 开第一条。</div>";
@@ -16073,7 +16143,7 @@ async function scNewThread() {
   try { r = await api.sidechat_new(); } catch (e) { return; }
   if (!r || !r.ok) { toast((r && r.msg) || "没开成", true); return; }
   SC.keys.add(r.key); SC.activeKey = r.key; SC.activeFile = r.file;
-  SC.busy = false; SC.bubble = null;
+  SC.busy = false; scResetStream();
   $("scBody").innerHTML = "";
   await scRefresh(r.file);
 }
@@ -16085,7 +16155,7 @@ async function scOpen(file) {
   try { r = await api.sidechat_read(file); } catch (e) { return; }
   if (!r || !r.ok) { toast((r && r.msg) || "读不出这条线程", true); return; }
   SC.keys.add(r.key); SC.activeKey = r.key; SC.activeFile = r.file;
-  SC.busy = !!r.busy; SC.bubble = null;
+  SC.busy = !!r.busy; scResetStream();
   const body = $("scBody");
   body.innerHTML = "";
   for (const m of (r.messages || [])) {
@@ -16154,16 +16224,20 @@ function SideChatFeed(e) {
   }
   switch (e.type) {
     case "text_delta": {
-      if (!SC.bubble) SC.bubble = scBubble("sc-a", "");
-      SC.bubble.textContent += e.text || "";
-      scScroll();
+      if (!SC.bubble) { SC.bubble = scBubble("sc-a", ""); SC.text = ""; }
+      SC.text += e.text || "";
+      if (!SC.timer) SC.timer = setTimeout(() => {
+        SC.timer = 0;
+        if (SC.bubble) { SC.bubble.textContent = SC.text; scScroll(); }
+      }, 90);
       break;
     }
     case "finish_stream": {
+      scFlushStream();
       if (SC.bubble && window.marked && marked.parse) {
-        SC.bubble.innerHTML = marked.parse(SC.bubble.textContent || "");
+        SC.bubble.innerHTML = marked.parse(SC.text || "");
       }
-      SC.bubble = null;
+      scResetStream();
       scScroll();
       break;
     }

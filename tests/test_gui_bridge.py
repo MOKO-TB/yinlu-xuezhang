@@ -1167,6 +1167,72 @@ def test_prefixed_bash_confirmation_is_readable(config, tmp_path):
     assert bridge._permission_detail_text(_tool("实现·bash"), {"command": "ls"}) == "$ ls"
 
 
+@pytest.mark.parametrize("cold", [False, True])
+def test_resume_releases_navigation_lock_for_disk_history_and_js(
+        config, tmp_path, monkeypatch, cold):
+    """慢 I/O 与渲染推送不得把其他导航/监控调用一起堵在导航锁外。"""
+    from minicode import gui_bridge as bridge_mod
+
+    bridge, window, _session = make(config, tmp_path, FakeLLM([]))
+    old = bridge._current
+    old.session.add_user("旧会话")
+    bridge.new_task()
+    if cold:
+        bridge._runners.pop(old.key)          # 强制走 JSONL 冷恢复,而不是活 runner
+
+    def assert_navigation_free():
+        acquired = []
+
+        def probe():
+            got = bridge._navigation_lock.acquire(timeout=1)
+            acquired.append(got)
+            if got:
+                bridge._navigation_lock.release()
+
+        thread = threading.Thread(target=probe)
+        thread.start()
+        thread.join(1.2)
+        assert not thread.is_alive() and acquired == [True], "慢路径仍持有导航锁"
+
+    real_history = bridge._messages_for_frontend
+    replayed = []
+    real_replay = bridge_mod.replay_log
+
+    def replay(path):
+        assert_navigation_free()
+        replayed.append(path)
+        return real_replay(path)
+
+    def history(session, workspace):
+        assert_navigation_free()
+        return real_history(session, workspace)
+
+    real_list = bridge_mod.list_sessions
+
+    def list_sessions(*args, **kwargs):
+        assert_navigation_free()
+        return real_list(*args, **kwargs)
+
+    real_evaluate = window.evaluate_js
+
+    def evaluate_js(code):
+        assert_navigation_free()
+        return real_evaluate(code)
+
+    monkeypatch.setattr(bridge, "_messages_for_frontend", history)
+    monkeypatch.setattr(bridge_mod, "replay_log", replay)
+    monkeypatch.setattr(bridge_mod, "list_sessions", list_sessions)
+    monkeypatch.setattr(window, "evaluate_js", evaluate_js)
+    window.events.clear()
+
+    got = bridge.resume_session(old.log_path.name)
+
+    assert got["ok"] and bridge._current.log_path == old.log_path
+    assert (bridge._current is old) == (not cold)
+    assert bool(replayed) == cold
+    assert window.of_type("resumed")[-1]["messages"][0]["text"] == "旧会话"
+
+
 @pytest.mark.parametrize("second_action", ["switch", "resume", "new"])
 def test_concurrent_workspace_navigation_is_serial(config, tmp_path, monkeypatch, second_action):
     from concurrent.futures import ThreadPoolExecutor

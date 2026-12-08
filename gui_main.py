@@ -162,8 +162,26 @@ def _reveal_window() -> None:
         tray.log(f"显示窗口失败: {type(e).__name__}: {e}")
 
 
+def _warm_model_runtime() -> None:
+    """窗口已启动后把首次提问要付的依赖导入移到空闲后台线程。"""
+    time.sleep(0.75)               # 先让首屏与输入框完成布局,不与它们抢 CPU
+    try:
+        from minicode.llm import warm_import
+        warm_import()
+    except Exception as exc:
+        _log_warning(f"模型组件预热没完成: {type(exc).__name__}: {exc}")
+
+
+def _start_model_warmup() -> None:
+    import threading
+    threading.Thread(target=_warm_model_runtime, daemon=True,
+                     name="model-runtime-warmup").start()
+
+
 def post_startup(ui, summon_hotkey: str = "") -> None:
     """webview.start 的回调(独立线程):补开右键菜单 + 接管关窗 + 自启进托盘。"""
+    # 先挂预热线程再接管原生窗口:后者慢环境最多等 10 秒,不该把首问预热也押后。
+    _start_model_warmup()
     _enable_native_context_menu()
     install_tray(ui)
     _start_summon_hotkey(summon_hotkey)

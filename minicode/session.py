@@ -181,6 +181,41 @@ def _drop_after_last_user(messages: list[dict]) -> list[dict]:
     return list(messages) if last_user < 0 else list(messages[:last_user + 1])
 
 
+def replay_log(path: Path) -> tuple[list[dict], int]:
+    """把 JSONL 重放成有效消息;只做读与解析,便于 GUI 在导航锁外预热。
+
+    返回 (消息列表, 修复的工具配对数);写 resumed/repaired 留档仍由 load_from
+    负责,因此预先读一遍不会产生任何磁盘副作用。
+    """
+    loaded: list[dict] = []
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if obj.get("role") in ("user", "assistant", "tool"):
+            loaded.append(obj)
+            continue
+        kind = str(obj.get("type") or "")
+        body = _snapshot_body(obj)
+        if kind == "cleared":
+            loaded = body if body is not None else []
+        elif kind == "compacted":
+            # 旧标记没有 body:当时确实压过,但没有可重放的快照,只能保留旧行为。
+            if body is not None:
+                loaded = body
+        elif kind == "regenerated":
+            loaded = body if body is not None else _drop_after_last_user(loaded)
+        elif kind == "resumed" and body is not None:
+            loaded = body
+    return repair_tool_pairs(loaded)
+
+
 class Session:
     def __init__(self, system_prompt: str, log_dir: Path | None = None,
                  workspace: Path | None = None, origin: str = ""):
@@ -276,40 +311,15 @@ class Session:
         """清空对话上下文,保留 system prompt。"""
         self._replace_messages([], log_marker="cleared", snapshot=True)
 
-    def load_from(self, path: Path) -> int:
+    def load_from(self, path: Path, prepared=None) -> int:
         """按追加日志重放有效上下文,返回恢复的消息条数。
 
         新日志里的 cleared/compacted/regenerated 标记带 `body` 快照,恢复时以它
         为准;旧日志没有快照时保持兼容:compacted 只能读回旧历史,cleared 清空,
         regenerated 按"最后一条用户消息之后全丢"重放。完整审计行始终留在盘上。
+        GUI 可传入 replay_log 在锁外得到的 prepared,避免同一文件解析两遍。
         """
-        loaded: list[dict] = []
-        for line in path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(obj, dict):
-                continue
-            if obj.get("role") in ("user", "assistant", "tool"):
-                loaded.append(obj)
-                continue
-            kind = str(obj.get("type") or "")
-            body = _snapshot_body(obj)
-            if kind == "cleared":
-                loaded = body if body is not None else []
-            elif kind == "compacted":
-                # 旧标记没有 body:当时确实压过,但没有可重放的快照,只能保留旧行为。
-                if body is not None:
-                    loaded = body
-            elif kind == "regenerated":
-                loaded = body if body is not None else _drop_after_last_user(loaded)
-            elif kind == "resumed" and body is not None:
-                loaded = body
-        loaded, fixed = repair_tool_pairs(loaded)
+        loaded, fixed = replay_log(path) if prepared is None else prepared
         self._log_path = path  # 后续对话继续写入该文件(标记也得落进这同一份留档)
         self._replace_messages(loaded, log_marker="resumed")
         if fixed:

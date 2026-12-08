@@ -536,7 +536,9 @@ TARGETS: dict[str, tuple[str, ...]] = {
                            # v0.9.114 W7:思考摘要进留档(漏 REASONING_CLIP = 几十 KB
                            # 思考原文撑爆留档;漏 LOCAL_KEYS = 出口剥不干净,严格
                            # 端点对未知字段报 400,"下一轮"莫名 400 回溯不到这轮)
-                           "REASONING_CLIP", "LOCAL_KEYS"),
+                           "REASONING_CLIP", "LOCAL_KEYS",
+                           # v0.9.189:锁外重放 JSONL(漏 `replay_log` = bridge 启动导入即炸)
+                           "replay_log"),
     # v0.9.40 D1/D2:压缩保头+尾、工具 schema 进估算(漏收 = 装好的包里这两条退化
     # 回"保尾丢头"和"只数消息"的旧尺子,而界面看不出来)
     # v0.9.106 Q2:占用明细那一处真相搬进 compaction(面板与命令行读同一份);
@@ -1186,6 +1188,8 @@ TARGETS: dict[str, tuple[str, ...]] = {
                              # 真客户端建不出来,而窗口和界面一切正常;漏
                              # `retryable_errors` = 断网重试永远不触发)
                              "_ai", "retryable_errors", "_build_client",
+                             # v0.9.189:窗口空闲期后台预热(漏 `warm_import` = 预热线程静默失效)
+                             "warm_import",
                              # v0.9.143 撞超限压一次再试(漏 `is_context_overflow` =
                              # agent 那边 import 就炸;漏标记表 = 认不出超限,白压或漏压)
                              "is_context_overflow", "_OVERFLOW_MARKERS"),
@@ -1528,6 +1532,8 @@ FRONTEND_TARGETS: tuple[str, ...] = (
     "MiniCodePages", "git_overview", "terminal_run", "file_read",
     "spSubBody", "fpList", "gpBody", "gpReview", "gpTest", "tpRunTests",
     # v0.9.165:智能生成提交说明
+    # v0.9.189:长历史字数惰性阈值 / 终端签名复用 / 侧聊流式收尾
+    "HISTORY_LAZY_CHARS", "tpSignature", "scFlushStream",
     "gpGenMsg",
     # v0.9.160 侧聊页(漏 SideChatFeed = 事件路由的钩子不在,侧聊的回复
     # 永远画不进页面;漏 scThread = 线程清单没有着落)

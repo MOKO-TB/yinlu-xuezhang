@@ -107,9 +107,11 @@ class GuiUI:
     # ---- 缓冲区(三处都只在 _send_lock 里被调,自己不再取锁)
     def _queue_locked(self, payload: dict) -> None:
         text = payload.get("text") or ""
-        if self._pending and self._pending[-1].get("type") == payload.get("type"):
-            # 相邻同类型合成一条:屏幕上"这一截正文"本来就是一起到的,合成一条
-            # 就少一次 DOM 改动 —— 这才是这一轮真正省下来的第二笔。
+        if (self._pending
+                and self._pending[-1].get("type") == payload.get("type")
+                and self._pending[-1].get("session") == payload.get("session")):
+            # 只有同会话、同类型才能合并:多会话共用这个缓冲区,少比 session
+            # 会把另一路后台回答并进眼前这条消息。合成一条也少一次 DOM 改动。
             last = self._pending[-1]
             last["text"] = (last.get("text") or "") + text
         else:

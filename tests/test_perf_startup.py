@@ -43,6 +43,26 @@ def test_constructing_the_llm_client_does_not_build_a_real_client():
     assert client._client_obj is None, "构造就建客户端 = 启动时又把 openai 导回来了"
 
 
+def test_window_idle_warmup_loads_only_the_model_dependency():
+    """显式预热可以导入 openai;普通模块导入与客户端构造仍保持惰性。"""
+    out = _run(
+        "import sys; import minicode.llm as llm; "
+        "print('openai' in sys.modules); llm.warm_import(); "
+        "print('openai' in sys.modules)")
+    assert out.splitlines() == ["False", "True"]
+
+
+def test_gui_starts_the_warmup_after_startup():
+    """预热接线在 post_startup 后段,不能把 1.25s 移回窗口出现之前。"""
+    src = (ROOT / "gui_main.py").read_text(encoding="utf-8")
+    post = src.split("def post_startup(", 1)[1].split("\ndef ", 1)[0]
+    warm = src.split("def _warm_model_runtime(", 1)[1].split("\ndef ", 1)[0]
+    assert "_start_model_warmup()" in post
+    assert "daemon=True" in src and 'name="model-runtime-warmup"' in src
+    assert "time.sleep(0.75)" in warm and "warm_import()" in warm
+    assert "OpenAI(" not in warm and "stream_chat(" not in warm
+
+
 def test_ssl_contexts_are_built_once_and_reused():
     from minicode import proactive
 
